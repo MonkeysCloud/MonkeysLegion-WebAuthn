@@ -127,15 +127,24 @@ final class WebAuthnTest extends TestCase
             attestationType: 'none',
             aaguid: '0000',
             createdAt: 1000,
+            backupEligible: true,
+            backupState: false,
+            uvInitialized: true,
         );
 
         $this->assertSame('cred-123', $source->credentialId);
         $this->assertSame(CoseAlgorithm::ES256, $source->algorithm);
         $this->assertSame(5, $source->signCount);
+        $this->assertTrue($source->backupEligible);
+        $this->assertFalse($source->backupState);
+        $this->assertTrue($source->uvInitialized);
 
         $arr = $source->toArray();
         $this->assertSame(-7, $arr['algorithm']);
         $this->assertSame('user-1', $arr['user_handle']);
+        $this->assertTrue($arr['backup_eligible']);
+        $this->assertFalse($arr['backup_state']);
+        $this->assertTrue($arr['uv_initialized']);
     }
 
     public function test_credential_source_from_array(): void
@@ -148,12 +157,34 @@ final class WebAuthnTest extends TestCase
             'sign_count'       => 10,
             'attestation_type' => 'none',
             'aaguid'           => 'abc',
+            'backup_eligible'  => true,
+            'backup_state'     => true,
+            'uv_initialized'   => true,
         ];
 
         $source = PublicKeyCredentialSource::fromArray($data);
         $this->assertSame('cred-1', $source->credentialId);
         $this->assertSame(CoseAlgorithm::ES256, $source->algorithm);
         $this->assertSame(10, $source->signCount);
+        $this->assertTrue($source->backupEligible);
+        $this->assertTrue($source->backupState);
+        $this->assertTrue($source->uvInitialized);
+    }
+
+    public function test_credential_source_from_array_defaults_backup_fields(): void
+    {
+        $data = [
+            'credential_id'  => base64_encode('cred-2'),
+            'public_key_pem' => 'PEM',
+            'algorithm'      => -7,
+            'user_handle'    => 'user-1',
+        ];
+
+        $source = PublicKeyCredentialSource::fromArray($data);
+        $this->assertFalse($source->backupEligible);
+        $this->assertFalse($source->backupState);
+        $this->assertFalse($source->uvInitialized);
+        $this->assertSame(0, $source->signCount);
     }
 
     public function test_creation_options(): void
@@ -620,16 +651,124 @@ final class WebAuthnTest extends TestCase
         $this->assertSame('required', $attr->userVerification);
     }
 
+    // ── COSE Key Parser — OKP/EdDSA Support ─────────────────
+
+    public function test_cose_key_okp_requires_eddsa_algorithm(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('OKP key type requires EdDSA algorithm');
+        $parser->coseKeyToPem([1 => 1, -2 => str_repeat("\x01", 32)], CoseAlgorithm::ES256);
+    }
+
+    public function test_cose_key_okp_missing_x(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('missing x coordinate');
+        $parser->coseKeyToPem([1 => 1], CoseAlgorithm::EdDSA);
+    }
+
+    public function test_cose_key_okp_wrong_length(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('expected 32 bytes');
+        $parser->coseKeyToPem([1 => 1, -2 => str_repeat("\x01", 16)], CoseAlgorithm::EdDSA);
+    }
+
+    public function test_cose_key_okp_valid_ed25519_produces_pem(): void
+    {
+        $parser = new CoseKeyParser();
+        $pem = $parser->coseKeyToPem([1 => 1, -2 => str_repeat("\x42", 32)], CoseAlgorithm::EdDSA);
+        $this->assertStringContainsString('BEGIN PUBLIC KEY', $pem);
+        $this->assertStringContainsString('END PUBLIC KEY', $pem);
+    }
+
+    public function test_cose_key_ec_missing_coordinates(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('missing x/y coordinates');
+        $parser->coseKeyToPem([1 => 2], CoseAlgorithm::ES256);
+    }
+
+    public function test_cose_key_rsa_missing_modulus(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('missing n/e');
+        $parser->coseKeyToPem([1 => 3], CoseAlgorithm::RS256);
+    }
+
+    public function test_cose_key_unsupported_type_throws(): void
+    {
+        $parser = new CoseKeyParser();
+        $this->expectException(WebAuthnException::class);
+        $this->expectExceptionMessage('Unsupported COSE key type: 99');
+        $parser->coseKeyToPem([1 => 99], CoseAlgorithm::ES256);
+    }
+
+    // ── CBOR Decoder — Edge Cases ────────────────────────────
+
+    public function test_cbor_decode_float32(): void
+    {
+        $cbor   = new CborDecoder();
+        $result = $cbor->decode("\xfa" . pack('G', 1.5));
+        $this->assertEqualsWithDelta(1.5, $result, 0.001);
+    }
+
+    public function test_cbor_decode_float64(): void
+    {
+        $cbor   = new CborDecoder();
+        $result = $cbor->decode("\xfb" . pack('E', 3.14));
+        $this->assertEqualsWithDelta(3.14, $result, 0.001);
+    }
+
+    public function test_cbor_decode_tag_wraps_value(): void
+    {
+        $cbor   = new CborDecoder();
+        // Tag 1 (0xc1) wrapping integer 42 (0x18 0x2a)
+        $result = $cbor->decode("\xc1\x18\x2a");
+        $this->assertSame(42, $result);
+    }
+
+    public function test_cbor_decode_uint64(): void
+    {
+        $cbor   = new CborDecoder();
+        // 4294967296 = 2^32, encoded as 0x1b 0x00 0x00 0x00 0x01 0x00 0x00 0x00 0x00
+        $result = $cbor->decode("\x1b\x00\x00\x00\x01\x00\x00\x00\x00");
+        $this->assertSame(4294967296, $result);
+    }
+
+    public function test_cbor_unsupported_simple_throws(): void
+    {
+        $cbor = new CborDecoder();
+        // 0xe0 = major 7, additional 0 → unsupported simple value 0
+        $this->expectException(CborException::class);
+        $cbor->decode("\xe0");
+    }
+
+    // ── Service — Configurable Origins ──────────────────────
+
+    public function test_service_allowed_origin_accepted(): void
+    {
+        $service = $this->createService(allowedOrigins: ['http://localhost:3000']);
+        $this->assertSame('example.com', $service->rp->id);
+    }
+
     // ── Helpers ──────────────────────────────────────────────
 
     private function createService(
         ?InMemoryCredentialRepository $credRepo = null,
         ?InMemoryChallengeStorage $challengeStore = null,
+        array $allowedOrigins = [],
     ): WebAuthnService {
         return new WebAuthnService(
             rp: new RelyingParty($this->rpId, $this->rpName),
             credentials: $credRepo ?? new InMemoryCredentialRepository(),
             challenges: $challengeStore ?? new InMemoryChallengeStorage(),
+            allowedOrigins: $allowedOrigins,
         );
     }
 

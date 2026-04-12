@@ -38,6 +38,7 @@ final class CoseKeyParser
         $keyType = $coseKey[1] ?? null;
 
         return match ($keyType) {
+            1       => $this->okpKeyToPem($coseKey, $algorithm),
             2       => $this->ec2KeyToPem($coseKey, $algorithm),
             3       => $this->rsaKeyToPem($coseKey),
             default => throw new WebAuthnException("Unsupported COSE key type: {$keyType}."),
@@ -148,6 +149,40 @@ final class CoseKeyParser
             . "-----END PUBLIC KEY-----\n";
     }
 
+    // ── OKP Key (Ed25519) ──────────────────────────────────────
+
+    private function okpKeyToPem(array $coseKey, CoseAlgorithm $algorithm): string
+    {
+        if ($algorithm !== CoseAlgorithm::EdDSA) {
+            throw new WebAuthnException(
+                "OKP key type requires EdDSA algorithm, got: {$algorithm->name}.",
+            );
+        }
+
+        // -2 = x (public key bytes)
+        $x = $coseKey[-2] ?? null;
+        if (!is_string($x)) {
+            throw new WebAuthnException('Invalid OKP COSE key: missing x coordinate.');
+        }
+
+        // Ed25519 public key is exactly 32 bytes
+        if (strlen($x) !== 32) {
+            throw new WebAuthnException('Invalid Ed25519 key: expected 32 bytes.');
+        }
+
+        // Build SubjectPublicKeyInfo DER for Ed25519
+        // AlgorithmIdentifier OID: 1.3.101.112 = 06 03 2b 65 70
+        $algorithmIdentifier = $this->asn1Sequence("\x06\x03\x2b\x65\x70");
+
+        $subjectPublicKey = "\x03" . $this->asn1Length(strlen($x) + 1) . "\x00" . $x;
+
+        $spki = $this->asn1Sequence($algorithmIdentifier . $subjectPublicKey);
+
+        return "-----BEGIN PUBLIC KEY-----\n"
+            . chunk_split(base64_encode($spki), 64, "\n")
+            . "-----END PUBLIC KEY-----\n";
+    }
+
     // ── EC Signature Conversion ────────────────────────────────
 
     /**
@@ -174,10 +209,10 @@ final class CoseKeyParser
             $s = "\x00" . $s;
         }
 
-        $rDer = "\x02" . chr(strlen($r)) . $r;
-        $sDer = "\x02" . chr(strlen($s)) . $s;
+        $rDer = "\x02" . $this->asn1Length(strlen($r)) . $r;
+        $sDer = "\x02" . $this->asn1Length(strlen($s)) . $s;
 
-        return "\x30" . chr(strlen($rDer) + strlen($sDer)) . $rDer . $sDer;
+        return "\x30" . $this->asn1Length(strlen($rDer) + strlen($sDer)) . $rDer . $sDer;
     }
 
     // ── ASN.1 DER Helpers ──────────────────────────────────────

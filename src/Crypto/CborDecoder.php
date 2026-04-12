@@ -29,6 +29,7 @@ final class CborDecoder
 {
     private string $data;
     private int $offset;
+    private int $dataLength;
 
     /**
      * Decode a CBOR byte string into a PHP value.
@@ -37,17 +38,16 @@ final class CborDecoder
      */
     public function decode(string $data): mixed
     {
-        $this->data   = $data;
-        $this->offset = 0;
+        $this->data       = $data;
+        $this->offset     = 0;
+        $this->dataLength = strlen($data);
 
-        $result = $this->decodeItem();
-
-        return $result;
+        return $this->decodeItem();
     }
 
     private function decodeItem(): mixed
     {
-        if ($this->offset >= strlen($this->data)) {
+        if ($this->offset >= $this->dataLength) {
             throw new CborException('Unexpected end of CBOR data.');
         }
 
@@ -149,7 +149,7 @@ final class CborDecoder
 
     private function readBytes(int $length): string
     {
-        if ($this->offset + $length > strlen($this->data)) {
+        if ($this->offset + $length > $this->dataLength) {
             throw new CborException('Unexpected end of CBOR data while reading bytes.');
         }
 
