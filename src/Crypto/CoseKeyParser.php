@@ -212,6 +212,8 @@ final class CoseKeyParser
         $rDer = "\x02" . $this->asn1Length(strlen($r)) . $r;
         $sDer = "\x02" . $this->asn1Length(strlen($s)) . $s;
 
+        // Use asn1Length() rather than chr() because chr() only encodes 0–255 and does not
+        // produce the DER long-form (0x81/0x82 prefix) required for lengths >= 128.
         return "\x30" . $this->asn1Length(strlen($rDer) + strlen($sDer)) . $rDer . $sDer;
     }
 

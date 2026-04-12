@@ -60,6 +60,9 @@ final class WebAuthnService
     }
     private RelyingParty $_rp;
 
+    /** Cached expected origin (https://{rp.id}) built once for constant-time comparison. */
+    private readonly string $expectedOrigin;
+
     public function __construct(
         RelyingParty $rp,
         private readonly CredentialRepositoryInterface $credentials,
@@ -71,9 +74,10 @@ final class WebAuthnService
         /** @var list<string> Additional allowed origins (e.g. http://localhost:3000 for dev). */
         private readonly array $allowedOrigins = [],
     ) {
-        $this->_rp     = $rp;
-        $this->cbor    = new CborDecoder();
-        $this->coseKey = new CoseKeyParser();
+        $this->_rp            = $rp;
+        $this->expectedOrigin = "https://{$rp->id}";
+        $this->cbor           = new CborDecoder();
+        $this->coseKey        = new CoseKeyParser();
     }
 
     // ── Registration Flow ──────────────────────────────────────
@@ -168,7 +172,7 @@ final class WebAuthnService
         // Validate origin (timing-safe)
         if (!$this->isOriginAllowed($clientData['origin'] ?? '')) {
             throw new InvalidAttestationException(
-                "Origin mismatch. Expected: https://{$this->_rp->id}.",
+                "Origin mismatch. Expected: {$this->expectedOrigin}.",
             );
         }
 
@@ -600,10 +604,11 @@ final class WebAuthnService
             throw new InvalidAttestationException('Invalid public key in FIDO U2F attestation.');
         }
 
-        // Validate EC coordinate lengths (P-256 = 32 bytes)
-        if (strlen($x) > 32 || strlen($y) > 32) {
+        // Validate EC coordinate lengths (P-256 = exactly 32 bytes after any leading-zero padding;
+        // reject zero-length or oversized coordinates as malformed)
+        if (strlen($x) === 0 || strlen($x) > 32 || strlen($y) === 0 || strlen($y) > 32) {
             throw new InvalidAttestationException(
-                'EC coordinate exceeds expected 32 bytes for P-256.',
+                'EC coordinate must be between 1 and 32 bytes for P-256.',
             );
         }
 
@@ -648,7 +653,7 @@ final class WebAuthnService
      */
     private function isOriginAllowed(string $origin): bool
     {
-        if (hash_equals("https://{$this->_rp->id}", $origin)) {
+        if (hash_equals($this->expectedOrigin, $origin)) {
             return true;
         }
 
