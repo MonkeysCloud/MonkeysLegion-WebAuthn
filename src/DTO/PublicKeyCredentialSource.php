@@ -33,6 +33,9 @@ final class PublicKeyCredentialSource
         public readonly ?string $attestationType = null,
         public readonly ?string $aaguid = null,
         public readonly int $createdAt = 0,
+        public readonly bool $backupEligible = false,
+        public readonly bool $backupState = false,
+        public readonly bool $uvInitialized = false,
     ) {}
 
     /**
@@ -41,14 +44,17 @@ final class PublicKeyCredentialSource
     public function toArray(): array
     {
         return [
-            'credential_id'   => base64_encode($this->credentialId),
-            'public_key_pem'  => $this->publicKeyPem,
-            'algorithm'       => $this->algorithm->value,
-            'user_handle'     => $this->userHandle,
-            'sign_count'      => $this->signCount,
+            'credential_id'    => base64_encode($this->credentialId),
+            'public_key_pem'   => $this->publicKeyPem,
+            'algorithm'        => $this->algorithm->value,
+            'user_handle'      => $this->userHandle,
+            'sign_count'       => $this->signCount,
             'attestation_type' => $this->attestationType,
-            'aaguid'          => $this->aaguid,
-            'created_at'      => $this->createdAt,
+            'aaguid'           => $this->aaguid,
+            'created_at'       => $this->createdAt,
+            'backup_eligible'  => $this->backupEligible,
+            'backup_state'     => $this->backupState,
+            'uv_initialized'   => $this->uvInitialized,
         ];
     }
 
@@ -66,6 +72,9 @@ final class PublicKeyCredentialSource
             attestationType: $data['attestation_type'] ?? null,
             aaguid: $data['aaguid'] ?? null,
             createdAt: $data['created_at'] ?? 0,
+            backupEligible: $data['backup_eligible'] ?? false,
+            backupState: $data['backup_state'] ?? false,
+            uvInitialized: $data['uv_initialized'] ?? false,
         );
     }
 }
