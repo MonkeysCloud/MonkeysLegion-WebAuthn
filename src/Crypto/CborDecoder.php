@@ -199,11 +199,11 @@ final class CborDecoder
         $mantissa = $half & 0x3ff;
 
         if ($exponent === 0) {
-            $value = ldexp($mantissa, -24);
+            $value = $mantissa * (2 ** -24);
         } elseif ($exponent === 31) {
             $value = $mantissa === 0 ? INF : NAN;
         } else {
-            $value = ldexp($mantissa + 1024, $exponent - 25);
+            $value = ($mantissa + 1024) * (2 ** ($exponent - 25));
         }
 
         return $sign ? -$value : $value;
