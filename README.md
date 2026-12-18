@@ -146,7 +146,44 @@ class SecureController
 - **Limited CBOR decoder** — only decodes WebAuthn structures, reduced attack surface
 - **Attestation verification** — packed (self-attestation) and fido-u2f formats
 
-## Implementing Storage for Production
+## Standalone durable credential storage
+
+`SqliteCredentialRepository` requires 64-bit PHP with `pdo_sqlite` and SQLite
+3.24 or newer. Apply `resources/sql/sqlite-credentials.sql` once through your
+migration system. Use a persistent database outside the web root and restrict
+access to that file and its backups.
+
+```php
+use MonkeysLegion\WebAuthn\Storage\SqliteCredentialRepository;
+
+$pdo = new PDO('sqlite:/path/to/passkeys.sqlite', options: [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_TIMEOUT => 5,
+]);
+$repository = new SqliteCredentialRepository($pdo, $trustedTenantId, $canonicalRpId);
+```
+
+Scope identifiers are matched exactly. Resolve them from trusted configuration
+or server-side tenant context, not request payloads. Within a tenant and RP,
+`register()` inserts only; duplicate credential IDs cannot replace an existing
+registration. IDs and handles passed to the repository are raw bytes.
+`deleteForUser()` requires both the credential ID and its owner's handle.
+
+`findById()` and `findByUserHandle()` return detached snapshots with opaque
+revisions. A caller uses the revision from the snapshot it verified when calling
+`compareAndSwapSignCount()`. The counter must increase, except `0 → 0` for
+counterless authenticators. Even then, a successful update changes the revision
+so two writes using the same snapshot cannot both succeed. A `false` result is
+not authentication success; do not retry it against a fresh snapshot to make a
+stale verification pass. Database failures throw. If the caller owns a
+transaction, it must commit before treating a write as durable.
+
+This storage contract is intentionally separate from the legacy
+`CredentialRepositoryInterface`. It is not a drop-in adapter for the current
+`WebAuthnService`; installing it does not enable passkey authentication or
+replace single-use challenge storage.
+
+## Legacy storage examples
 
 ### Credential Repository (Database)
 

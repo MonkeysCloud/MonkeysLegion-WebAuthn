@@ -25,6 +25,9 @@
         "phpunit/phpunit": "^11.0",
         "phpstan/phpstan": "^2.0"
     },
+    "suggest": {
+        "ext-pdo_sqlite": "Required for the optional SqliteCredentialRepository adapter."
+    },
     "autoload": {
         "psr-4": {
             "MonkeysLegion\\WebAuthn\\": "src/"
