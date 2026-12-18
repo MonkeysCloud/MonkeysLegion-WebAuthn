@@ -26,7 +26,8 @@
         "phpstan/phpstan": "^2.0"
     },
     "suggest": {
-        "ext-pdo_sqlite": "Required for the optional SqliteCredentialRepository adapter."
+        "ext-pdo_mysql": "Required to use PdoCredentialRepository with MySQL.",
+        "ext-pdo_sqlite": "Required to use PdoCredentialRepository with SQLite."
     },
     "autoload": {
         "psr-4": {

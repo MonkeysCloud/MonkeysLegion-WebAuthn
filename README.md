@@ -148,25 +148,37 @@ class SecureController
 
 ## Standalone durable credential storage
 
-`SqliteCredentialRepository` requires 64-bit PHP with `pdo_sqlite` and SQLite
-3.24 or newer. Apply `resources/sql/sqlite-credentials.sql` once through your
-migration system. Use a persistent database outside the web root and restrict
-access to that file and its backups.
+`PdoCredentialRepository` requires 64-bit PHP. Apply the migration for your
+backend once through your migration system:
+
+| Backend | PHP extension | Migration |
+|---|---|---|
+| SQLite 3.24+ | `pdo_sqlite` | `resources/sql/sqlite-credentials.sql` |
+| MySQL 8.0.16+ (InnoDB, page size at least 16 KiB) | `pdo_mysql` | `resources/sql/mysql-credentials.sql` |
+
+For SQLite, use a persistent database outside the web root. For MySQL, use
+strict SQL mode. Restrict access to the database and its backups.
 
 ```php
-use MonkeysLegion\WebAuthn\Storage\SqliteCredentialRepository;
+use MonkeysLegion\WebAuthn\Storage\PdoCredentialRepository;
 
 $pdo = new PDO('sqlite:/path/to/passkeys.sqlite', options: [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
     PDO::ATTR_TIMEOUT => 5,
 ]);
-$repository = new SqliteCredentialRepository($pdo, $trustedTenantId, $canonicalRpId);
+// Or connect to MySQL with PDO::ERRMODE_EXCEPTION and native prepares:
+// $pdo = new PDO($mysqlDsn, $dbUser, $dbPassword, [
+//     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+//     PDO::ATTR_EMULATE_PREPARES => false,
+// ]);
+$repository = new PdoCredentialRepository($pdo, $trustedTenantId, $canonicalRpId);
 ```
 
 Scope identifiers are matched exactly. Resolve them from trusted configuration
 or server-side tenant context, not request payloads. Within a tenant and RP,
 `register()` inserts only; duplicate credential IDs cannot replace an existing
-registration. IDs and handles passed to the repository are raw bytes.
+registration. Credential IDs and user handles are raw bytes (1–1023 and 1–64
+bytes, respectively). Tenant IDs are 1–255 bytes and RP IDs are 1–253 bytes.
 `deleteForUser()` requires both the credential ID and its owner's handle.
 
 `findById()` and `findByUserHandle()` return detached snapshots with opaque
@@ -183,9 +195,26 @@ This storage contract is intentionally separate from the legacy
 `WebAuthnService`; installing it does not enable passkey authentication or
 replace single-use challenge storage.
 
+### Running the repository tests
+
+Run `vendor/bin/phpunit` after `composer install`. SQLite tests use temporary
+files. MySQL tests use native prepared statements and are opt-in; point them
+only at an empty, disposable database where the test user can create and drop
+`webauthn_credentials`:
+
+```sh
+WEBAUTHN_MYSQL_TEST_DSN='mysql:host=127.0.0.1;dbname=webauthn_test;charset=utf8mb4' \
+WEBAUTHN_MYSQL_TEST_USER=webauthn_test \
+WEBAUTHN_MYSQL_TEST_PASSWORD=your-test-password \
+    vendor/bin/phpunit
+```
+
 ## Legacy storage examples
 
 ### Credential Repository (Database)
+
+This legacy example assumes its own `legacy_webauthn_credentials` table, not
+one of the scoped schemas above.
 
 ```php
 use MonkeysLegion\WebAuthn\Contract\CredentialRepositoryInterface;
@@ -198,7 +227,7 @@ final class DatabaseCredentialRepository implements CredentialRepositoryInterfac
     public function findById(string $credentialId): ?PublicKeyCredentialSource
     {
         $stmt = $this->pdo->prepare(
-            'SELECT * FROM webauthn_credentials WHERE credential_id = ?'
+            'SELECT * FROM legacy_webauthn_credentials WHERE credential_id = ?'
         );
         $stmt->execute([base64_encode($credentialId)]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);

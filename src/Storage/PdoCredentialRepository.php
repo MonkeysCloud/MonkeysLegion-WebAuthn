@@ -12,26 +12,29 @@ use MonkeysLegion\WebAuthn\DTO\StoredCredential;
 use MonkeysLegion\WebAuthn\Enum\CoseAlgorithm;
 use MonkeysLegion\WebAuthn\Exception\DuplicateCredentialException;
 use PDO;
+use PDOException;
 use PDOStatement;
 use UnexpectedValueException;
 
-/** SQLite storage only; the scope must come from trusted server configuration. */
-final class SqliteCredentialRepository implements ScopedCredentialRepositoryInterface
+/** SQLite or MySQL storage; the scope must come from trusted server configuration. */
+final class PdoCredentialRepository implements ScopedCredentialRepositoryInterface
 {
     private const MAX_SIGN_COUNT = 4294967295;
     private const KEY = 'tenant_id = :tenant AND rp_id = :rp AND credential_id = :id';
+
+    private readonly string $driver;
 
     public function __construct(
         private readonly PDO $pdo,
         private readonly string $tenantId,
         private readonly string $rpId,
     ) {
-        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite' || PHP_INT_SIZE < 8) {
-            throw new InvalidArgumentException('Credential storage requires PDO SQLite and 64-bit PHP.');
+        $this->driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if (!in_array($this->driver, ['sqlite', 'mysql'], true) || PHP_INT_SIZE < 8) {
+            throw new InvalidArgumentException('Credential storage requires PDO SQLite or MySQL and 64-bit PHP.');
         }
-        if ($tenantId === '' || $rpId === '') {
-            throw new InvalidArgumentException('Tenant and relying party must be configured.');
-        }
+        self::validateLength($tenantId, 255, 'Tenant ID');
+        self::validateLength($rpId, 253, 'Relying party ID');
         $this->requireExceptionMode();
     }
 
@@ -57,12 +60,11 @@ final class SqliteCredentialRepository implements ScopedCredentialRepositoryInte
 
     public function register(PublicKeyCredentialSource $source): void
     {
-        if ($source->credentialId === '' || $source->userHandle === '') {
-            throw new InvalidArgumentException('Credential ID and user handle cannot be empty.');
-        }
+        self::validateLength($source->credentialId, 1023, 'Credential ID');
+        self::validateLength($source->userHandle, 64, 'User handle');
         self::validateSignCount($source->signCount);
 
-        $inserted = $this->run(<<<'SQL'
+        $sql = <<<'SQL'
             INSERT INTO webauthn_credentials (
                 tenant_id, rp_id, credential_id, user_handle, public_key_pem, algorithm,
                 sign_count, revision, attestation_type, aaguid, created_at,
@@ -71,8 +73,14 @@ final class SqliteCredentialRepository implements ScopedCredentialRepositoryInte
                 :tenant, :rp, :id, :handle, :pem, :algorithm,
                 :counter, :revision, :attestation, :aaguid, :created,
                 :eligible, :backup, :uv
-            ) ON CONFLICT (tenant_id, rp_id, credential_id) DO NOTHING
-            SQL, [
+            )
+            SQL;
+        if ($this->driver === 'sqlite') {
+            $sql .= ' ON CONFLICT (tenant_id, rp_id, credential_id) DO NOTHING';
+        }
+
+        try {
+            $inserted = $this->run($sql, [
                 'id' => base64_encode($source->credentialId),
                 'handle' => base64_encode($source->userHandle),
                 'pem' => $source->publicKeyPem,
@@ -86,6 +94,13 @@ final class SqliteCredentialRepository implements ScopedCredentialRepositoryInte
                 'backup' => (int) $source->backupState,
                 'uv' => (int) $source->uvInitialized,
             ])->rowCount();
+        } catch (PDOException $e) {
+            // The MySQL migration has one unique key: (tenant_id, rp_id, credential_id).
+            if ($this->driver === 'mysql' && ($e->errorInfo[1] ?? null) === 1062) {
+                throw new DuplicateCredentialException('Credential ID already registered in this scope.');
+            }
+            throw $e;
+        }
 
         if ($inserted === 0) {
             throw new DuplicateCredentialException('Credential ID already registered in this scope.');
@@ -98,12 +113,14 @@ final class SqliteCredentialRepository implements ScopedCredentialRepositoryInte
 
         return $this->run(
             'UPDATE webauthn_credentials SET sign_count = :counter, revision = :next WHERE ' . self::KEY
-            . ' AND revision = :expected AND (sign_count < :counter OR (sign_count = 0 AND :counter = 0))',
+            . ' AND revision = :expected AND (sign_count < :higher OR (sign_count = 0 AND :zero = 0))',
             [
                 'id' => base64_encode($credentialId),
                 'expected' => $expectedRevision,
                 'next' => self::newRevision(),
                 'counter' => $newSignCount,
+                'higher' => $newSignCount,
+                'zero' => $newSignCount,
             ],
         )->rowCount() === 1;
     }
@@ -137,6 +154,13 @@ final class SqliteCredentialRepository implements ScopedCredentialRepositoryInte
     {
         if ($this->pdo->getAttribute(PDO::ATTR_ERRMODE) !== PDO::ERRMODE_EXCEPTION) {
             throw new LogicException('Credential storage requires PDO::ERRMODE_EXCEPTION.');
+        }
+    }
+
+    private static function validateLength(string $value, int $max, string $label): void
+    {
+        if ($value === '' || strlen($value) > $max) {
+            throw new InvalidArgumentException("$label must be between 1 and $max bytes.");
         }
     }
 
