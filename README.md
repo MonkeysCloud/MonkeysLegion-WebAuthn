@@ -195,12 +195,42 @@ This storage contract is intentionally separate from the legacy
 `WebAuthnService`; installing it does not enable passkey authentication or
 replace single-use challenge storage.
 
+## Standalone durable challenge storage
+
+`PdoChallengeStorage` uses a separate table. Apply
+`resources/sql/sqlite-challenges.sql` or `resources/sql/mysql-challenges.sql`
+using the same backend prerequisites as the credential repository.
+
+```php
+use MonkeysLegion\WebAuthn\Enum\ChallengeCeremony;
+use MonkeysLegion\WebAuthn\Storage\PdoChallengeStorage;
+
+$storage = new PdoChallengeStorage($pdo, $trustedTenantId, $canonicalRpId);
+$challenge = random_bytes(32);
+$storage->store($serverSessionContext, ChallengeCeremony::Registration, $userHandle, $challenge);
+// On completion, with the same trusted context and the decoded response challenge:
+$consumed = $storage->consume($serverSessionContext, ChallengeCeremony::Registration, $userHandle, $receivedChallenge);
+```
+
+The context must come from server-side session state and must not be shared
+across unrelated sessions. Use a non-secret opaque context (not a session
+cookie or bearer token). Use `null` as the owner only for discoverable
+`Authentication` ceremonies. Contexts are 1–255 bytes; non-null user handles
+are 1–64 raw bytes. TTL is 1–86400 seconds, measured by the database clock.
+Multiple outstanding challenges can coexist. The database stores a challenge
+digest; a single conditional delete consumes the matching live challenge.
+A mismatch does not delete another challenge, and storage errors throw.
+Run `purgeExpired()` periodically for each active tenant/RP scope to bound
+retention. Use a PDO connection with exception mode and autocommit enabled;
+do not wrap these methods in a caller transaction. A consumed challenge is
+not proof of authentication by itself.
+
 ### Running the repository tests
 
 Run `vendor/bin/phpunit` after `composer install`. SQLite tests use temporary
 files. MySQL tests use native prepared statements and are opt-in; point them
 only at an empty, disposable database where the test user can create and drop
-`webauthn_credentials`:
+`webauthn_credentials` and `webauthn_challenges`:
 
 ```sh
 WEBAUTHN_MYSQL_TEST_DSN='mysql:host=127.0.0.1;dbname=webauthn_test;charset=utf8mb4' \
