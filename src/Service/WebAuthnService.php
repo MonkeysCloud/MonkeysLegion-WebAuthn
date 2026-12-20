@@ -14,21 +14,27 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\WebAuthn\Service;
 
+use InvalidArgumentException;
 use MonkeysLegion\WebAuthn\Contract\ChallengeStorageInterface;
 use MonkeysLegion\WebAuthn\Contract\CredentialRepositoryInterface;
+use MonkeysLegion\WebAuthn\Contract\ScopedChallengeStorageInterface;
+use MonkeysLegion\WebAuthn\Contract\VerifierCredentialRepositoryInterface;
 use MonkeysLegion\WebAuthn\Crypto\CborDecoder;
 use MonkeysLegion\WebAuthn\Crypto\CoseKeyParser;
 use MonkeysLegion\WebAuthn\DTO\CreationOptions;
 use MonkeysLegion\WebAuthn\DTO\PublicKeyCredentialSource;
 use MonkeysLegion\WebAuthn\DTO\RelyingParty;
 use MonkeysLegion\WebAuthn\DTO\RequestOptions;
+use MonkeysLegion\WebAuthn\DTO\StoredCredential;
 use MonkeysLegion\WebAuthn\DTO\UserEntity;
 use MonkeysLegion\WebAuthn\Enum\AttestationConveyance;
 use MonkeysLegion\WebAuthn\Enum\AuthenticatorAttachment;
+use MonkeysLegion\WebAuthn\Enum\ChallengeCeremony;
 use MonkeysLegion\WebAuthn\Enum\CoseAlgorithm;
 use MonkeysLegion\WebAuthn\Enum\ResidentKey;
 use MonkeysLegion\WebAuthn\Enum\UserVerification;
 use MonkeysLegion\WebAuthn\Exception\ChallengeExpiredException;
+use MonkeysLegion\WebAuthn\Exception\DuplicateCredentialException;
 use MonkeysLegion\WebAuthn\Exception\InvalidAssertionException;
 use MonkeysLegion\WebAuthn\Exception\InvalidAttestationException;
 
@@ -65,15 +71,29 @@ final class WebAuthnService
 
     public function __construct(
         RelyingParty $rp,
-        private readonly CredentialRepositoryInterface $credentials,
-        private readonly ChallengeStorageInterface $challenges,
+        private readonly CredentialRepositoryInterface|VerifierCredentialRepositoryInterface $credentials,
+        private readonly ChallengeStorageInterface|ScopedChallengeStorageInterface $challenges,
         /** @var list<CoseAlgorithm> */
         private readonly array $algorithms = [CoseAlgorithm::ES256, CoseAlgorithm::RS256],
         private readonly int $challengeTtl = 300,
         private readonly int $timeout = 60000,
         /** @var list<string> Additional allowed origins (e.g. http://localhost:3000 for dev). */
         private readonly array $allowedOrigins = [],
+        /** Trusted server-side ceremony context; required with scoped storage. */
+        private readonly ?string $challengeContext = null,
     ) {
+        if ($credentials instanceof VerifierCredentialRepositoryInterface) {
+            if (!$challenges instanceof ScopedChallengeStorageInterface
+                || $credentials->tenantId() !== $challenges->tenantId()
+                || $credentials->rpId() !== $rp->id || $challenges->rpId() !== $rp->id) {
+                throw new InvalidArgumentException('Durable verification requires credential and challenge storage in the same tenant and RP.');
+            }
+            if ($challengeContext === null || $challengeContext === '' || strlen($challengeContext) > 255) {
+                throw new InvalidArgumentException('Durable verification requires a server-side context of 1–255 bytes.');
+            }
+        } elseif ($challenges instanceof ScopedChallengeStorageInterface || $challengeContext !== null) {
+            throw new InvalidArgumentException('Scoped challenges require durable credential storage.');
+        }
         $this->_rp            = $rp;
         $this->expectedOrigin = "https://{$rp->id}";
         $this->cbor           = new CborDecoder();
@@ -96,15 +116,10 @@ final class WebAuthnService
     ): CreationOptions {
         $challenge = random_bytes(32);
 
-        // Store challenge bound to user
-        $this->challenges->store(
-            "reg:{$user->id}",
-            $challenge,
-            $this->challengeTtl,
-        );
+        $this->storeChallenge(ChallengeCeremony::Registration, $user->id, $challenge);
 
         // Exclude already-registered credentials
-        $existing = $this->credentials->findByUserHandle($user->id);
+        $existing = $this->getCredentials($user->id);
         $excludeIds = array_map(
             fn(PublicKeyCredentialSource $c) => $c->credentialId,
             $existing,
@@ -149,10 +164,16 @@ final class WebAuthnService
         array $response,
         ?UserVerification $userVerificationRequirement = null,
     ): PublicKeyCredentialSource {
-        // 1. Consume the challenge
-        $expectedChallenge = $this->challenges->consume("reg:{$userHandle}");
-        if ($expectedChallenge === null) {
-            throw new ChallengeExpiredException('Registration challenge not found or expired.');
+        $scoped = $this->challenges instanceof ScopedChallengeStorageInterface;
+        if ($this->credentials instanceof VerifierCredentialRepositoryInterface) {
+            $this->credentials->requireAutocommit();
+        }
+        $expectedChallenge = null;
+        if (!$scoped) {
+            $expectedChallenge = $this->challenges->consume("reg:{$userHandle}");
+            if ($expectedChallenge === null) {
+                throw new ChallengeExpiredException('Registration challenge not found or expired.');
+            }
         }
 
         // 2. Decode clientDataJSON
@@ -165,7 +186,7 @@ final class WebAuthnService
         }
 
         $receivedChallenge = $this->decodeBase64Url($clientData['challenge'] ?? '');
-        if (!hash_equals($expectedChallenge, $receivedChallenge)) {
+        if ($expectedChallenge !== null && !hash_equals($expectedChallenge, $receivedChallenge)) {
             throw new InvalidAttestationException('Challenge mismatch.');
         }
 
@@ -174,6 +195,10 @@ final class WebAuthnService
             throw new InvalidAttestationException(
                 "Origin mismatch. Expected: {$this->expectedOrigin}.",
             );
+        }
+
+        if ($scoped) {
+            $this->consumeScopedChallenge(ChallengeCeremony::Registration, $userHandle, $receivedChallenge);
         }
 
         // 4. Decode attestation object (CBOR)
@@ -269,7 +294,16 @@ final class WebAuthnService
             uvInitialized: $authData['flags']['uv'] ?? false,
         );
 
-        $this->credentials->save($credentialSource);
+        if ($this->credentials instanceof VerifierCredentialRepositoryInterface) {
+            $this->credentials->requireAutocommit();
+            try {
+                $this->credentials->register($credentialSource);
+            } catch (DuplicateCredentialException $e) {
+                throw new InvalidAttestationException('Credential ID is already registered.', previous: $e);
+            }
+        } else {
+            $this->credentials->save($credentialSource);
+        }
 
         return $credentialSource;
     }
@@ -285,13 +319,12 @@ final class WebAuthnService
     ): RequestOptions {
         $challenge = random_bytes(32);
 
-        $storageKey = $userHandle !== null ? "auth:{$userHandle}" : 'auth:anonymous';
-        $this->challenges->store($storageKey, $challenge, $this->challengeTtl);
+        $this->storeChallenge(ChallengeCeremony::Authentication, $userHandle, $challenge);
 
         // If user handle provided, allow their registered credentials
         $allowCredentials = [];
         if ($userHandle !== null) {
-            $credentials = $this->credentials->findByUserHandle($userHandle);
+            $credentials = $this->getCredentials($userHandle);
             $allowCredentials = array_map(
                 fn(PublicKeyCredentialSource $c) => $c->credentialId,
                 $credentials,
@@ -334,25 +367,37 @@ final class WebAuthnService
     ): PublicKeyCredentialSource {
         // 1. Find the credential
         $credentialIdRaw = $this->decodeBase64Url($response['id'] ?? '');
-        $credential      = $this->credentials->findById($credentialIdRaw);
+        $snapshot = null;
+        if ($this->credentials instanceof VerifierCredentialRepositoryInterface) {
+            $this->credentials->requireAutocommit();
+            $snapshot = $this->credentials->findById($credentialIdRaw);
+            $credential = $snapshot?->source;
+        } else {
+            $credential = $this->credentials->findById($credentialIdRaw);
+        }
 
         if ($credential === null) {
             throw new InvalidAssertionException('Credential not found.');
         }
 
-        // Resolve user handle
-        $resolvedUserHandle = $userHandle ?? $credential->userHandle;
-        $storageKey = "auth:{$resolvedUserHandle}";
-
-        // If anonymous flow, try the anonymous key
-        if ($userHandle === null && $this->challenges->consume($storageKey) === null) {
-            $storageKey = 'auth:anonymous';
-        }
-
-        // 2. Consume the challenge
-        $expectedChallenge = $this->challenges->consume($storageKey);
-        if ($expectedChallenge === null) {
-            throw new ChallengeExpiredException('Authentication challenge not found or expired.');
+        $expectedChallenge = null;
+        if ($this->challenges instanceof ScopedChallengeStorageInterface) {
+            $returnedHandle = $response['userHandle'] ?? null;
+            if (($userHandle !== null && !hash_equals($credential->userHandle, $userHandle))
+                || ($userHandle === null && $returnedHandle === null)
+                || ($returnedHandle !== null && !hash_equals($credential->userHandle, $this->decodeBase64Url($returnedHandle)))) {
+                throw new InvalidAssertionException('Credential owner does not match the ceremony.');
+            }
+        } else {
+            // Preserve the legacy challenge storage path for existing integrations.
+            $storageKey = 'auth:' . ($userHandle ?? $credential->userHandle);
+            if ($userHandle === null && $this->challenges->consume($storageKey) === null) {
+                $storageKey = 'auth:anonymous';
+            }
+            $expectedChallenge = $this->challenges->consume($storageKey);
+            if ($expectedChallenge === null) {
+                throw new ChallengeExpiredException('Authentication challenge not found or expired.');
+            }
         }
 
         // 3. Decode clientDataJSON
@@ -365,8 +410,11 @@ final class WebAuthnService
         }
 
         $receivedChallenge = $this->decodeBase64Url($clientData['challenge'] ?? '');
-        if (!hash_equals($expectedChallenge, $receivedChallenge)) {
+        if ($expectedChallenge !== null && !hash_equals($expectedChallenge, $receivedChallenge)) {
             throw new InvalidAssertionException('Challenge mismatch.');
+        }
+        if ($snapshot !== null && strlen($receivedChallenge) !== 32) {
+            throw new InvalidAssertionException('Invalid authentication challenge length.');
         }
 
         if (!$this->isOriginAllowed($clientData['origin'] ?? '')) {
@@ -396,7 +444,8 @@ final class WebAuthnService
 
         // 9. Verify sign count (detect cloned authenticators)
         $newSignCount = $authData['signCount'] ?? 0;
-        if ($newSignCount > 0 && $newSignCount <= $credential->signCount) {
+        if (($newSignCount > 0 || ($snapshot !== null && $credential->signCount > 0))
+            && $newSignCount <= $credential->signCount) {
             throw new InvalidAssertionException(
                 'Sign count regression detected — possible authenticator clone.',
             );
@@ -419,8 +468,17 @@ final class WebAuthnService
             throw new InvalidAssertionException('Signature verification failed.');
         }
 
-        // 11. Update sign count
-        $this->credentials->updateSignCount($credentialIdRaw, $newSignCount);
+        // A verified assertion does not succeed until both durable writes succeed.
+        if ($this->credentials instanceof VerifierCredentialRepositoryInterface) {
+            $this->consumeScopedChallenge(ChallengeCeremony::Authentication, $userHandle, $receivedChallenge);
+            $this->credentials->requireAutocommit();
+            if ($snapshot === null
+                || !$this->credentials->compareAndSwapSignCount($credentialIdRaw, $snapshot->revision, $newSignCount)) {
+                throw new InvalidAssertionException('Credential changed during verification. Start a new ceremony.');
+            }
+        } else {
+            $this->credentials->updateSignCount($credentialIdRaw, $newSignCount);
+        }
         $credential->signCount = $newSignCount;
 
         return $credential;
@@ -435,15 +493,27 @@ final class WebAuthnService
      */
     public function getCredentials(string $userHandle): array
     {
-        return $this->credentials->findByUserHandle($userHandle);
+        return array_map(
+            static fn(PublicKeyCredentialSource|StoredCredential $credential): PublicKeyCredentialSource =>
+                $credential instanceof StoredCredential ? $credential->source : $credential,
+            $this->credentials->findByUserHandle($userHandle),
+        );
     }
 
     /**
      * Delete a credential.
      */
-    public function deleteCredential(string $credentialId): void
+    public function deleteCredential(string $credentialId, ?string $userHandle = null): void
     {
-        $this->credentials->delete($credentialId);
+        if ($this->credentials instanceof VerifierCredentialRepositoryInterface) {
+            if ($userHandle === null || $userHandle === '') {
+                throw new InvalidArgumentException('Scoped deletion requires a trusted user handle.');
+            }
+            $this->credentials->requireAutocommit();
+            $this->credentials->deleteForUser($credentialId, $userHandle);
+        } else {
+            $this->credentials->delete($credentialId);
+        }
     }
 
     // ── Authenticator Data Parser ──────────────────────────────
@@ -625,6 +695,31 @@ final class WebAuthnService
     }
 
     // ── Helpers ─────────────────────────────────────────────────
+
+    private function storeChallenge(ChallengeCeremony $ceremony, ?string $userHandle, string $challenge): void
+    {
+        if ($this->challenges instanceof ScopedChallengeStorageInterface) {
+            $this->challenges->store($this->scopedContext(), $ceremony, $userHandle, $challenge, $this->challengeTtl);
+        } else {
+            $key = $ceremony === ChallengeCeremony::Registration ? "reg:{$userHandle}" : 'auth:' . ($userHandle ?? 'anonymous');
+            $this->challenges->store($key, $challenge, $this->challengeTtl);
+        }
+    }
+
+    private function consumeScopedChallenge(ChallengeCeremony $ceremony, ?string $userHandle, string $challenge): void
+    {
+        if (!$this->challenges instanceof ScopedChallengeStorageInterface) {
+            throw new \LogicException('Scoped challenge storage was not configured.');
+        }
+        if (strlen($challenge) !== 32 || !$this->challenges->consume($this->scopedContext(), $ceremony, $userHandle, $challenge)) {
+            throw new ChallengeExpiredException('Challenge not found, expired, or already used.');
+        }
+    }
+
+    private function scopedContext(): string
+    {
+        return $this->challengeContext ?? throw new \LogicException('Scoped challenge context was not configured.');
+    }
 
     /**
      * Decode base64url (URL-safe base64 without padding).

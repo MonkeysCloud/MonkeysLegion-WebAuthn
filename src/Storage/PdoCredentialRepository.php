@@ -6,7 +6,7 @@ namespace MonkeysLegion\WebAuthn\Storage;
 
 use InvalidArgumentException;
 use LogicException;
-use MonkeysLegion\WebAuthn\Contract\ScopedCredentialRepositoryInterface;
+use MonkeysLegion\WebAuthn\Contract\VerifierCredentialRepositoryInterface;
 use MonkeysLegion\WebAuthn\DTO\PublicKeyCredentialSource;
 use MonkeysLegion\WebAuthn\DTO\StoredCredential;
 use MonkeysLegion\WebAuthn\Enum\CoseAlgorithm;
@@ -17,7 +17,7 @@ use PDOStatement;
 use UnexpectedValueException;
 
 /** SQLite or MySQL storage; the scope must come from trusted server configuration. */
-final class PdoCredentialRepository implements ScopedCredentialRepositoryInterface
+final class PdoCredentialRepository implements VerifierCredentialRepositoryInterface
 {
     private const MAX_SIGN_COUNT = 4294967295;
     private const KEY = 'tenant_id = :tenant AND rp_id = :rp AND credential_id = :id';
@@ -36,6 +36,25 @@ final class PdoCredentialRepository implements ScopedCredentialRepositoryInterfa
         self::validateLength($tenantId, 255, 'Tenant ID');
         self::validateLength($rpId, 253, 'Relying party ID');
         $this->requireExceptionMode();
+    }
+
+    public function tenantId(): string
+    {
+        return $this->tenantId;
+    }
+
+    public function rpId(): string
+    {
+        return $this->rpId;
+    }
+
+    public function requireAutocommit(): void
+    {
+        $this->requireExceptionMode();
+        if ($this->pdo->inTransaction() || ($this->driver === 'mysql'
+            && (int) $this->pdo->query('SELECT @@session.autocommit')->fetchColumn() !== 1)) {
+            throw new LogicException('The durable verifier requires an autocommit credential connection.');
+        }
     }
 
     public function findById(string $credentialId): ?StoredCredential
